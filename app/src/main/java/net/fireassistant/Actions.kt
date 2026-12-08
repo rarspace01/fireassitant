@@ -148,6 +148,7 @@ class Actions(context: Context) {
      * A live view left open (e.g. across /api/sleep) freezes, and opening the camera again only
      * brings that frozen screen back. So, as a person would, leave it with Back and open the
      * camera again: if Tapo isn't in front yet, open the camera first to find out what it shows.
+     * The "Tapo Care Cloud Storage" ad in the live view is closed by [GestureService] afterwards.
      */
     fun openTapoCamera(deviceId: String): ActionResult {
         val id = deviceId.trim()
@@ -174,6 +175,7 @@ class Actions(context: Context) {
                 Thread.sleep(1_000)
             }
         }
+        GestureService.armTapoAdDismiss()
         val result = start(intent, "opened Tapo camera $id")
         if (!result.ok) return result
         return ActionResult(true, (done + result.message).joinToString(", "))
