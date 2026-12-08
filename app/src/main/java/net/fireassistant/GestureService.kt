@@ -3,14 +3,19 @@ package net.fireassistant
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Path
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
+import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * Swipes up on the lock screen, reads the ADB pairing dialog in Settings (see [readPairing]), reports which Home Assistant dashboard is showing, and taps "Install" in the system package installer while an
- * update started by /api/update or the app's update button is pending (see [armInstall]). Fire OS blocks keyguard dismissal for third-party
+ * update started by /api/update or the app's update button is pending (see [armInstall]). It also closes the
+ * "Tapo Care Cloud Storage" ad in the Tapo live view shortly after /api/tapo/camera (see [armTapoAdDismiss]). Fire OS blocks keyguard dismissal for third-party
  * apps, so a swipe is the only way past the "Special Offers" (ad-supported) lock screen.
  */
 class GestureService : AccessibilityService() {
@@ -32,6 +37,10 @@ class GestureService : AccessibilityService() {
             openedDashboard = null
         }
         val now = System.currentTimeMillis()
+        if (now < tapoAdArmedUntil && event?.packageName?.toString() == TAPO_PACKAGE) {
+            dismissTapoAd(now)
+            return
+        }
         val awaitingDone = now < Prefs.installDoneUntil(this)
         if (now > installArmedUntil && !awaitingDone) return
         val root = rootInActiveWindow ?: return
@@ -60,6 +69,84 @@ class GestureService : AccessibilityService() {
     }
 
     override fun onInterrupt() = Unit
+
+    private var lastTapoAdCheck = 0L
+
+    /**
+     * Closes the "Tapo Care Cloud Storage" upgrade banner with its X. The banner is found by its
+     * title (text containing "Tapo Care" that isn't the plain "Tapo Care" button of the live view);
+     * the X is a small, text-less node in the top-right corner of the banner. Only the X itself is
+     * tapped, never the banner, because tapping the banner opens the upgrade page.
+     */
+    private fun dismissTapoAd(now: Long) {
+        if (now - lastTapoAdCheck < 400) return
+        lastTapoAdCheck = now
+        val root = try { rootInActiveWindow } catch (e: Exception) { null } ?: return
+        if (root.packageName?.toString() != TAPO_PACKAGE) return
+        val titles = TAPO_AD_TITLES.flatMap { root.findAccessibilityNodeInfosByText(it) }
+            .filter { n -> val t = n.text?.toString()?.trim().orEmpty(); t.length > "Tapo Care".length }
+        tapoAdStatus = if (titles.isEmpty()) "armed, banner not seen yet" else "banner seen, close button not found"
+        val screenH = resources.displayMetrics.heightPixels
+        for (title in titles) {
+            var container: AccessibilityNodeInfo? = title.parent
+            var depth = 0
+            while (container != null && depth++ < 5) {
+                val c = container
+                val b = Rect().also { c.getBoundsInScreen(it) }
+                if (b.height() > screenH * 0.35f) break
+                val close = findCloseButton(c, b)
+                if (close != null && tapNode(close)) {
+                    tapoAdArmedUntil = 0
+                    tapoAdStatus = "closed at ${java.util.Date(now)}"
+                    Log.i(TAG, "closed Tapo Care ad")
+                    return
+                }
+                container = c.parent
+            }
+        }
+    }
+
+    private fun findCloseButton(container: AccessibilityNodeInfo, box: Rect): AccessibilityNodeInfo? {
+        if (box.width() <= 0 || box.height() <= 0) return null
+        val candidates = ArrayList<Pair<AccessibilityNodeInfo, Rect>>()
+        val queue = ArrayDeque<AccessibilityNodeInfo>().apply { add(container) }
+        var visited = 0
+        while (queue.isNotEmpty() && visited++ < MAX_NODES) {
+            val node = queue.removeFirst()
+            for (i in 0 until node.childCount) node.getChild(i)?.let(queue::add)
+            if (node === container) continue
+            val desc = node.contentDescription?.toString().orEmpty()
+            if (CLOSE_DESCRIPTIONS.any { desc.contains(it, ignoreCase = true) }) return node
+            if (!node.text.isNullOrBlank()) continue
+            val r = Rect().also { node.getBoundsInScreen(it) }
+            val small = r.width() in 1..(box.width() / 5) && r.height() in 1..(box.width() / 5)
+            val topRight = r.centerX() > box.left + box.width() * 0.75f && r.centerY() < box.top + box.height() * 0.4f
+            if (small && topRight) candidates += node to r
+        }
+        // Most top-right first.
+        return candidates.maxByOrNull { (_, r) -> r.centerX() - r.centerY() }?.first
+    }
+
+    /** Clicks [node] (or a small clickable parent of it); otherwise taps its centre. */
+    private fun tapNode(node: AccessibilityNodeInfo): Boolean {
+        val r = Rect().also { node.getBoundsInScreen(it) }
+        var cur: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (cur != null && depth++ < 3) {
+            val c = cur
+            val cb = Rect().also { c.getBoundsInScreen(it) }
+            // A clickable parent much bigger than the X is the banner itself: don't click that.
+            if (cb.width() > r.width() * 3 || cb.height() > r.height() * 3) break
+            if (c.isClickable && c.isEnabled) return c.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            cur = c.parent
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        val path = Path().apply { moveTo(r.exactCenterX(), r.exactCenterY()) }
+        val tap = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 50))
+            .build()
+        return dispatchGesture(tap, null, null)
+    }
 
     private fun swipeUp(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
@@ -103,6 +190,61 @@ class GestureService : AccessibilityService() {
         /** Allow the next installer confirmation dialog (within 3 minutes) to be tapped automatically. */
         fun armInstall() {
             installArmedUntil = System.currentTimeMillis() + 3 * 60_000
+        }
+
+        private const val TAG = "FireAssistant"
+        private const val TAPO_PACKAGE = "com.tplink.iot"
+        private val TAPO_AD_TITLES = listOf("Tapo Care")
+        private val CLOSE_DESCRIPTIONS = listOf("close", "schließen", "dismiss")
+
+        @Volatile
+        private var tapoAdArmedUntil = 0L
+
+        /** Close the Tapo Care ad if it shows up in the Tapo app within the next 30 seconds. */
+        fun armTapoAdDismiss() {
+            tapoAdArmedUntil = System.currentTimeMillis() + 30_000
+            tapoAdStatus = "armed, banner not seen yet"
+        }
+
+        /** What the Tapo ad dismissal last did, for /api/debug/ui. */
+        @Volatile
+        var tapoAdStatus = "not armed"
+            private set
+
+        /**
+         * The accessibility tree of the window in front as JSON (class, text, description, view id,
+         * bounds, flags, children), for /api/debug/ui. Null if the service is off or nothing is
+         * focused. Only covers the apps listed in accessibility_config.xml.
+         */
+        fun dumpActiveWindow(maxNodes: Int = 1500): JSONObject? {
+            val root = try { instance?.rootInActiveWindow } catch (e: Exception) { null } ?: return null
+            var count = 0
+            fun dump(node: AccessibilityNodeInfo, depth: Int): JSONObject {
+                count++
+                val r = Rect().also { node.getBoundsInScreen(it) }
+                val o = JSONObject()
+                    .put("class", node.className?.toString())
+                    .put("bounds", "[${r.left},${r.top}][${r.right},${r.bottom}]")
+                node.text?.let { o.put("text", it.toString()) }
+                node.contentDescription?.let { o.put("desc", it.toString()) }
+                node.viewIdResourceName?.let { o.put("id", it) }
+                if (node.isClickable) o.put("clickable", true)
+                if (!node.isEnabled) o.put("enabled", false)
+                if (!node.isVisibleToUser) o.put("visible", false)
+                val kids = JSONArray()
+                for (i in 0 until node.childCount) {
+                    if (count >= maxNodes || depth > 60) { o.put("truncated", true); break }
+                    node.getChild(i)?.let { kids.put(dump(it, depth + 1)) }
+                }
+                if (kids.length() > 0) o.put("children", kids)
+                return o
+            }
+            val tree = try { dump(root, 0) } catch (e: Exception) { JSONObject().put("error", e.toString()) }
+            return JSONObject()
+                .put("package", root.packageName?.toString())
+                .put("node_count", count)
+                .put("tapo_ad", tapoAdStatus)
+                .put("root", tree)
         }
 
         fun swipeUnlock(): Boolean = instance?.swipeUp() ?: false

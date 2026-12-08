@@ -15,6 +15,7 @@ Port `8765`. GET or POST. Authenticate with `Authorization: Bearer <token>` or `
 | `/api/ha` | Open the Home Assistant companion app (no-op if already in front) |
 | `/api/ha/dashboard?path=lovelace/kitchen` | Show a dashboard, doing only what is missing: wakes the screen, unlocks, and navigates (`homeassistant://navigate/<path>`) unless Home Assistant is already showing that dashboard. Home Assistant doesn't need to be open first. |
 | `/api/tapo/camera?id=<device id>` | Open the Tapo app on one camera's live view, waking and unlocking first if needed (see [Tapo cameras](#tapo-cameras)) |
+| `/api/debug/ui` | Dump the accessibility tree of the window in front as JSON (class, text, description, view id, bounds, clickable), plus `tapo_ad`: what the Tapo Care ad dismissal last did. Only works for apps the accessibility service sees (Settings, package installer, Home Assistant, Tapo). For debugging without ADB, like `uiautomator dump`. |
 | `/api/adb` | Report the ADB ports and pairing code as JSON: `connect_port` (wireless debugging), `pairing_port` and `pairing_code` (the "Pair device with pairing code" dialog), `tcp_port` (classic `adb tcpip`), `wireless_debugging` (on/off) and `pairing_error`. Every call opens Settings and the pairing dialog through the accessibility service and leaves it open, because the code and port are only valid while it is showing. Turns wireless debugging on if `WRITE_SECURE_SETTINGS` was granted. Unavailable values are `null`. Takes a few seconds. Add `?pairing=false` to skip the automation: nothing is opened, and the code is only returned if the dialog happens to be in front. **Exposes a credential to anyone with the API token.** |
 
 Responses are JSON: `{"ok": true, "message": "..."}`. The message says what was done, e.g. `screen woken, unlocked, opened dashboard lovelace/kitchen` or `dashboard lovelace/kitchen already shown`.
@@ -111,6 +112,8 @@ The device ID is the camera's Tapo cloud ID, not its name or MAC address. The Ta
 
 Unlike `/api/ha/dashboard`, this always opens the camera again even if it is already on screen, because there is no reliable way to tell which camera Tapo is showing.
 
+For 30 seconds after opening the camera, the accessibility service watches for the "Tapo Care Cloud Storage" upgrade banner in the live view and closes it with its X. It only taps the X, never the banner itself (which would open the upgrade page). If a Tapo update changes the banner, it simply stays open. To see why, call `/api/debug/ui` while the banner is showing: `tapo_ad` says whether the banner was found, and the tree shows how it is built.
+
 ## Releases
 
 Every push to `main` (except docs-only changes) runs `.github/workflows/release.yml`, which builds the release APK and publishes it as a GitHub release tagged `v1.0.<run number>`. Pull requests run a debug build and lint (`ci.yml`). Dependabot checks daily to keep Gradle dependencies and the workflow actions up to date.
@@ -121,7 +124,7 @@ To sign with your own key, add these repository secrets: `KEYSTORE_BASE64` (`bas
 
 Tap **Check for updates** in the app. If a newer GitHub release exists, **Download and install** fetches the APK and hands it to Android's installer; the token and permissions are kept. The first time, Android asks you to allow installs from Fire Assistant. This only works between builds signed with the same key (CI releases); a locally built debug APK must be uninstalled first.
 
-`/api/update` needs the accessibility service and "Display over other apps", and Android's "install unknown apps" permission for Fire Assistant (tap **Check for updates** once, or `adb shell appops set net.fireassistant REQUEST_INSTALL_PACKAGES allow`). It replies `updating to vX` or `up to date` straight away; the install finishes about 20 seconds later and the API restarts by itself. The accessibility service only sees the system package installer and the Home Assistant app, and only taps Install within 3 minutes of an `/api/update` call or a tap on **Download and install** in the app.
+`/api/update` needs the accessibility service and "Display over other apps", and Android's "install unknown apps" permission for Fire Assistant (tap **Check for updates** once, or `adb shell appops set net.fireassistant REQUEST_INSTALL_PACKAGES allow`). It replies `updating to vX` or `up to date` straight away; the install finishes about 20 seconds later and the API restarts by itself. The accessibility service only sees the system package installer, the Home Assistant app and the Tapo app, and only taps Install within 3 minutes of an `/api/update` call or a tap on **Download and install** in the app.
 
 ## Notes
 
