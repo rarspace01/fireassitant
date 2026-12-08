@@ -9,6 +9,8 @@ import android.os.Build
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * Swipes up on the lock screen, reads the ADB pairing dialog in Settings (see [readPairing]), reports which Home Assistant dashboard is showing, and taps "Install" in the system package installer while an
@@ -83,6 +85,7 @@ class GestureService : AccessibilityService() {
         if (root.packageName?.toString() != TAPO_PACKAGE) return
         val titles = TAPO_AD_TITLES.flatMap { root.findAccessibilityNodeInfosByText(it) }
             .filter { n -> val t = n.text?.toString()?.trim().orEmpty(); t.length > "Tapo Care".length }
+        tapoAdStatus = if (titles.isEmpty()) "armed, banner not seen yet" else "banner seen, close button not found"
         val screenH = resources.displayMetrics.heightPixels
         for (title in titles) {
             var container: AccessibilityNodeInfo? = title.parent
@@ -94,6 +97,7 @@ class GestureService : AccessibilityService() {
                 val close = findCloseButton(c, b)
                 if (close != null && tapNode(close)) {
                     tapoAdArmedUntil = 0
+                    tapoAdStatus = "closed at ${java.util.Date(now)}"
                     Log.i(TAG, "closed Tapo Care ad")
                     return
                 }
@@ -199,6 +203,48 @@ class GestureService : AccessibilityService() {
         /** Close the Tapo Care ad if it shows up in the Tapo app within the next 30 seconds. */
         fun armTapoAdDismiss() {
             tapoAdArmedUntil = System.currentTimeMillis() + 30_000
+            tapoAdStatus = "armed, banner not seen yet"
+        }
+
+        /** What the Tapo ad dismissal last did, for /api/debug/ui. */
+        @Volatile
+        var tapoAdStatus = "not armed"
+            private set
+
+        /**
+         * The accessibility tree of the window in front as JSON (class, text, description, view id,
+         * bounds, flags, children), for /api/debug/ui. Null if the service is off or nothing is
+         * focused. Only covers the apps listed in accessibility_config.xml.
+         */
+        fun dumpActiveWindow(maxNodes: Int = 1500): JSONObject? {
+            val root = try { instance?.rootInActiveWindow } catch (e: Exception) { null } ?: return null
+            var count = 0
+            fun dump(node: AccessibilityNodeInfo, depth: Int): JSONObject {
+                count++
+                val r = Rect().also { node.getBoundsInScreen(it) }
+                val o = JSONObject()
+                    .put("class", node.className?.toString())
+                    .put("bounds", "[${r.left},${r.top}][${r.right},${r.bottom}]")
+                node.text?.let { o.put("text", it.toString()) }
+                node.contentDescription?.let { o.put("desc", it.toString()) }
+                node.viewIdResourceName?.let { o.put("id", it) }
+                if (node.isClickable) o.put("clickable", true)
+                if (!node.isEnabled) o.put("enabled", false)
+                if (!node.isVisibleToUser) o.put("visible", false)
+                val kids = JSONArray()
+                for (i in 0 until node.childCount) {
+                    if (count >= maxNodes || depth > 60) { o.put("truncated", true); break }
+                    node.getChild(i)?.let { kids.put(dump(it, depth + 1)) }
+                }
+                if (kids.length() > 0) o.put("children", kids)
+                return o
+            }
+            val tree = try { dump(root, 0) } catch (e: Exception) { JSONObject().put("error", e.toString()) }
+            return JSONObject()
+                .put("package", root.packageName?.toString())
+                .put("node_count", count)
+                .put("tapo_ad", tapoAdStatus)
+                .put("root", tree)
         }
 
         fun swipeUnlock(): Boolean = instance?.swipeUp() ?: false

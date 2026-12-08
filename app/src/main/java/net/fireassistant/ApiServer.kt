@@ -13,6 +13,7 @@ import java.security.MessageDigest
  *   /api/ha
  *   /api/ha/dashboard?path=lovelace/kitchen
  *   /api/tapo/camera?id=<Tapo device ID>
+ *   /api/debug/ui  -> accessibility tree of the window in front as JSON
  *   /api/adb[?pairing=false]  -> {wireless_debugging, connect_port, pairing_port, pairing_code, tcp_port, pairing_error}; ports are null when unavailable
  */
 class ApiServer(
@@ -30,6 +31,12 @@ class ApiServer(
 
         if (session.uri.trimEnd('/') == "/api/adb") {
             return newFixedLengthResponse(Response.Status.OK, "application/json", adbPorts.query(openPairing = !session.parameters["pairing"]?.firstOrNull().equals("false", ignoreCase = true)).toString())
+        }
+
+        if (session.uri.trimEnd('/') == "/api/debug/ui") {
+            val dump = GestureService.dumpActiveWindow()
+                ?: return json(409, false, "no window to dump: accessibility service off, screen locked, or the app in front isn't one the service can see")
+            return newFixedLengthResponse(Response.Status.OK, "application/json", dump.toString(2))
         }
 
         val result = when (session.uri.trimEnd('/')) {
