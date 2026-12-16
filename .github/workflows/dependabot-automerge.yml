@@ -4,6 +4,7 @@ on:
   pull_request:
 
 permissions:
+  actions: write
   contents: write
   pull-requests: write
 
@@ -16,9 +17,15 @@ jobs:
         uses: dependabot/fetch-metadata@v3
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
-      # Queues the merge; GitHub performs it once required checks (CI) are green.
+      # A merge made with GITHUB_TOKEN does not fire the push event, so Release would never run
+      # for Dependabot updates. Wait for the required checks (CI), merge, then start Release
+      # explicitly: workflow_dispatch is the one event GITHUB_TOKEN may trigger.
       - if: steps.metadata.outputs.update-type == 'version-update:semver-minor' || steps.metadata.outputs.update-type == 'version-update:semver-patch'
-        run: gh pr merge --auto --squash "$PR_URL"
+        run: |
+          sleep 30 # let CI register its check before watching
+          gh pr checks "$PR_URL" --required --watch --fail-fast --interval 30
+          gh pr merge --squash "$PR_URL"
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref main
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
